@@ -1,5 +1,5 @@
 ## Image for building
-FROM golang:1.25-alpine AS build-env
+FROM golang:1.26.11-alpine3.24 AS build-env
 
 
 # TARGETPLATFORM should be one of linux/amd64 or linux/arm64.
@@ -41,11 +41,11 @@ RUN CGO_LDFLAGS="$CGO_LDFLAGS -lstdc++ -lm -lsodium" \
     LINK_STATICALLY=true \
     make build
 
-FROM alpine:3.20 AS run
+FROM alpine:3.24.4 AS run
 # Create a user
 RUN addgroup --gid 1138 -S vigilante && adduser --uid 1138 -S vigilante -G vigilante
 # hadolint ignore=DL3018
-RUN apk --no-cache add bash curl jq && rm -rf /var/cache/apk/*
+RUN apk --no-cache upgrade && apk --no-cache add bash curl jq && rm -rf /var/cache/apk/*
 
 # Label should match your github repo
 LABEL org.opencontainers.image.source="https://github.com/babylonlabs-io/vigilante:${VERSION}"
