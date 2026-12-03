@@ -212,8 +212,10 @@ func (bs *BTCSlasher) SlashFinalityProvider(extractedFpBTCSK *btcec.PrivateKey) 
 		return fmt.Errorf("failed to get BTC delegations under finality provider %s: %w", fpBTCPK.MarshalHex(), err)
 	}
 
-	// Initialize a semaphore to control the number of concurrent operations
+	// sem bounds the build+broadcast phase, waitSem the k-deep confirmation
+	// polls that follow it
 	sem := semaphore.NewWeighted(bs.maxSlashingConcurrency)
+	waitSem := semaphore.NewWeighted(confirmationWaitConcurrency)
 	activeBTCDels = append(activeBTCDels, unbondedBTCDels...)
 	delegations := activeBTCDels
 
@@ -223,18 +225,11 @@ func (bs *BTCSlasher) SlashFinalityProvider(extractedFpBTCSK *btcec.PrivateKey) 
 		bs.wg.Add(1)
 		go func(d *bstypes.BTCDelegationResponse) {
 			defer bs.wg.Done()
-			ctx, cancel := bs.quitContext()
-			defer cancel()
 
-			// Acquire the semaphore before interacting with the BTC node
-			if err := sem.Acquire(ctx, 1); err != nil {
-				bs.logger.Errorf("failed to acquire semaphore: %v", err)
-
-				return
-			}
-			defer sem.Release(1)
-
-			bs.slashBTCDelegation(fpBTCPK, extractedFpBTCSK, d)
+			// the permit bounds the build+broadcast phase only (see
+			// broadcastSlashingTx), so a long k-deep confirmation wait
+			// cannot starve the remaining delegations
+			bs.slashBTCDelegation(sem, waitSem, fpBTCPK, extractedFpBTCSK, d)
 		}(del)
 	}
 
