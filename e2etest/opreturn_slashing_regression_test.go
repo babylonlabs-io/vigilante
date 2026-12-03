@@ -48,6 +48,10 @@ var e2eMainnetSlashingPkScript = []byte{
 }
 
 func TestSlasher_SlashesBeyondWorkerLimitOnOpReturnBurn(t *testing.T) {
+	// runs with the other e2e tests: the suite has a per-package timeout and
+	// this one creates 21 delegations, so overlap it rather than serialize it
+	t.Parallel()
+
 	// the slasher's default worker limit, 20
 	bstCfg := config.DefaultBTCStakingTrackerConfig()
 	numDels := int(bstCfg.MaxSlashingConcurrency) + 1
