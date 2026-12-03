@@ -775,13 +775,17 @@ func (tm *TestManager) VoteAndEquivocateFrom(
 
 	tm.waitForFpPubRandTimestamped(t, fpSK.PubKey())
 
+	lastLogged := time.Time{}
 	require.Eventually(t, func() bool {
 		acr, err := tm.BabylonClient.ActivatedHeight()
 		if err != nil {
-			st, serr := tm.BabylonClient.RPCClient.Status(context.Background())
-			if serr == nil {
-				t.Logf("waiting for BTC staking activation at Babylon height %d: %v",
-					st.SyncInfo.LatestBlockHeight, err)
+			// keep the wait diagnosable without flooding the log
+			if time.Since(lastLogged) > 15*time.Second {
+				if st, serr := tm.BabylonClient.RPCClient.Status(context.Background()); serr == nil {
+					t.Logf("waiting for BTC staking activation at Babylon height %d: %v",
+						st.SyncInfo.LatestBlockHeight, err)
+					lastLogged = time.Now()
+				}
 			}
 
 			return false
