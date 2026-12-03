@@ -70,6 +70,10 @@ linters:
       - linters:
           - forbidigo
         path-except: _test\.go
+      - linters:
+          - revive
+        text: "avoid package names that conflict with Go standard library package names"
+        path: '(^|/)(metrics|version)/'
     paths:
       - e2etest
       - third_party$

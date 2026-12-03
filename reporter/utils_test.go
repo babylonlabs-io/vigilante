@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/babylonlabs-io/babylon/v4/client/babylonclient"
-	"github.com/lightningnetwork/lnd/lntest/mock"
 
 	"github.com/babylonlabs-io/babylon/v4/testutil/datagen"
 	btcctypes "github.com/babylonlabs-io/babylon/v4/x/btccheckpoint/types"
@@ -33,7 +32,7 @@ func newMockReporter(t *testing.T, ctrl *gomock.Controller) (
 	mockBabylonClient.EXPECT().GetConfig().Return(&cfg.Babylon).AnyTimes()
 	mockBabylonClient.EXPECT().BTCCheckpointParams().Return(
 		&btcctypes.QueryParamsResponse{Params: btccParams}, nil).AnyTimes()
-	mockNotifier := mock.ChainNotifier{}
+	mockNotifier := mockChainNotifier{}
 
 	r, err := reporter.New(
 		&cfg.Reporter,
