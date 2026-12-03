@@ -425,22 +425,23 @@ func TestUnbondingLoaded(t *testing.T) {
 	t1 := time.Now()
 	var wg sync.WaitGroup
 	for i, staker := range stakers {
+		topUnspentResult, err := tm.BTCClient.ListUnspent()
+		require.NoError(t, err)
+
+		unspentIdx := i % len(topUnspentResult)
+		topUTXO, err := types.NewUTXO(&topUnspentResult[unspentIdx], regtestParams)
+		require.NoError(t, err)
+		staker.CreateStakingTx(t, tm, []*btcec.PublicKey{fpSK.PubKey()}, topUTXO, addr, bsParams)
+		staker.SendTxAndWait(t, tm, staker.stakingSlashingInfo.StakingTx)
+
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			topUnspentResult, err := tm.BTCClient.ListUnspent()
-			require.NoError(t, err)
-
-			unspentIdx := i % len(topUnspentResult)
-			topUTXO, err := types.NewUTXO(&topUnspentResult[unspentIdx], regtestParams)
-			require.NoError(t, err)
-			staker.CreateStakingTx(t, tm, []*btcec.PublicKey{fpSK.PubKey()}, topUTXO, addr, bsParams)
-			staker.SendTxAndWait(t, tm, staker.stakingSlashingInfo.StakingTx)
-
 			var res *btcjson.TxRawResult
+			var err error
 			require.Eventually(t, func() bool {
 				res, err = tm.BTCClient.GetRawTransactionVerbose(staker.stakingMsgTxHash)
-				return err == nil
+				return err == nil && len(res.BlockHash) > 0
 			}, eventuallyWaitTimeOut, eventuallyPollTime)
 			blockHash, err := chainhash.NewHashFromStr(res.BlockHash)
 			require.NoError(t, err)
@@ -951,14 +952,6 @@ func TestStakeExpansionFlow(t *testing.T) {
 // final require.Eventually block will time out, signaling that the babylon
 // image needs to be bumped.
 func TestStakeExpansionParentUnbondAtOneDeepWhenChildUnbondedEarly(t *testing.T) {
-	// babylondGHSAFixVersion is the first babylond release containing the
-	// server-side fix that accepts MsgBTCUndelegate for the parent at sub-k
-	// depth when the child stake-expansion is already unbonded. go.mod still
-	// pins v4.2.x for the Go SDK; we only override the docker image tag so
-	// this test exercises the v4.3 server behavior. Drop the override once
-	// the babylon Go dep is bumped.
-	const babylondGHSAFixVersion = "v4.3.0"
-
 	t.Parallel()
 	// segwit is activated at height 300. It's necessary for staking/slashing tx
 	numMatureOutputs := uint32(300)
@@ -966,7 +959,6 @@ func TestStakeExpansionParentUnbondAtOneDeepWhenChildUnbondedEarly(t *testing.T)
 	tm := StartManager(t,
 		WithNumMatureOutputs(numMatureOutputs),
 		WithEpochInterval(defaultEpochInterval),
-		WithBabylonVersion(babylondGHSAFixVersion),
 	)
 	defer tm.Stop(t)
 	tm.CatchUpBTCLightClient(t)

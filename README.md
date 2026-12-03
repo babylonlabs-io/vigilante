@@ -11,7 +11,7 @@ There are four vigilante programs:
 
 ## Requirements
 
-- [Go 1.23](https://go.dev/dl/go1.23.0.src.tar.gz)
+- [Go 1.26.10 or later](https://go.dev/dl/)
 - [Bitcoind](https://bitcoincore.org/bin)
 - Package [libzmq](https://github.com/zeromq/libzmq)
 
@@ -90,7 +90,7 @@ bitcoind -regtest \
          -rpcbind=0.0.0.0:18443 \
          -zmqpubsequence=tcp://0.0.0.0:28333 \
          -datadir=/data/.bitcoin \
-         
+
 ```
 
 Leave this process running.
@@ -191,7 +191,7 @@ go run $VIGILANTE_PATH/cmd/main.go monitor \
 #### Running the BTC staking tracker
 
 We first need to ensure that a BTC full node and the Babylon node that we want to monitor are started running.
-Additionally, we need to have an instance of [electrs indexer](https://github.com/mempool/electrs) running. 
+Additionally, we need to have an instance of [electrs indexer](https://github.com/mempool/electrs) running.
 Follow the instructions in the `electrs` repository to set up the indexer. We recommend using their [docker image](https://hub.docker.com/r/mempool/electrs).
 
 To connect to your local bitcoind instance, you can use the following command:
