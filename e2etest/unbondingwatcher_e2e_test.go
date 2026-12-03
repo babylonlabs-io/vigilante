@@ -485,23 +485,39 @@ func TestUnbondingLoaded(t *testing.T) {
 		return indexerTip == int(btcTip)
 	}, eventuallyWaitTimeOut, eventuallyPollTime)
 
-	// async send delegations
+	// async send delegations, and mine a block every 5s while the test runs.
+	// Both goroutines touch t, so they must not outlive the test: an
+	// assertion from a finished test panics the whole package.
+	var asyncWg sync.WaitGroup
+
+	asyncWg.Add(1)
 	go func() {
+		defer asyncWg.Done()
+
 		t3 := time.Now()
+		var sendWg sync.WaitGroup
 		for _, staker := range stakers {
+			sendWg.Add(1)
 			go func() {
+				defer sendWg.Done()
+
 				staker.SendDelegation(t, tm, signerAddr, []*btcec.PublicKey{fpSK.PubKey()}, bsParams)
 				staker.SendCovSig(t, tm)
 				staker.stakeReportedAt = time.Now()
 			}()
 			time.Sleep(200 * time.Millisecond)
 		}
+		sendWg.Wait()
+
 		timeSendDelegation := time.Since(t3)
 		t.Logf("time to send delegations: %v", timeSendDelegation)
 	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	asyncWg.Add(1)
 	go func(ctx context.Context) {
+		defer asyncWg.Done()
+
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 
@@ -514,6 +530,12 @@ func TestUnbondingLoaded(t *testing.T) {
 			}
 		}
 	}(ctx)
+
+	stopAsync := func() {
+		cancel()
+		asyncWg.Wait()
+	}
+	t.Cleanup(stopAsync)
 
 	activeMap := make(map[string]struct{})
 	require.Eventually(t, func() bool {
@@ -543,7 +565,7 @@ func TestUnbondingLoaded(t *testing.T) {
 		return len(activeMap) == len(stakers)
 	}, 135*time.Minute, 700*time.Millisecond)
 
-	cancel()
+	stopAsync()
 
 	t.Logf("avg time to detect unbonding: %v", avgTimeToDetectUnbonding(stakers))
 	t.Logf("time to create staking txs: %v", timeCreateStakingTx)
