@@ -60,4 +60,3 @@ jobs:
     uses: babylonlabs-io/.github/.github/workflows/reusable_docker_pipeline.yml@902082b8e5c0a1fed7be6980fa6a1b77fc005c06 # v0.23.0 https://github.com/babylonlabs-io/.github/releases/tag/v0.23.0
     with:
      publish: false
-     trivy_nofail: true
