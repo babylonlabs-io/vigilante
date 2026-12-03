@@ -66,6 +66,10 @@ type TestManagerConfig struct {
 	// BabylonVersion overrides the babylond docker image tag for this test.
 	// Empty means use the default derived from go.mod.
 	BabylonVersion string
+	// SlashingPkScript overrides the btcstaking module's slashing_pk_script
+	// genesis parameter. Empty means the default used by every other test (the
+	// miner's own address script).
+	SlashingPkScript []byte
 }
 
 func defaultTestManagerConfig() *TestManagerConfig {
@@ -101,6 +105,14 @@ func WithNumCovenants(numCovenants uint) TestManagerOption {
 func WithBabylonVersion(version string) TestManagerOption {
 	return func(config *TestManagerConfig) {
 		config.BabylonVersion = version
+	}
+}
+
+// WithSlashingPkScript sets the btcstaking module's slashing_pk_script genesis
+// parameter. bbn-1 mainnet uses OP_RETURN "babylon" (6a07626162796c6f6e).
+func WithSlashingPkScript(pkScript []byte) TestManagerOption {
+	return func(config *TestManagerConfig) {
+		config.SlashingPkScript = pkScript
 	}
 }
 
@@ -165,7 +177,18 @@ func StartManager(t *testing.T, options ...TestManagerOption) *TestManager {
 	passphrase := "pass"
 	_ = btcHandler.CreateWallet("default", passphrase)
 
-	internalBtcRpc := fmt.Sprintf("%s:18443", bitcoind.Container.NetworkSettings.IPAddress)
+	// Docker Engine >= 29 no longer fills the legacy top-level IPAddress field;
+	// fall back to the per-network address (harness compat only)
+	bitcoindIP := bitcoind.Container.NetworkSettings.IPAddress
+	if bitcoindIP == "" {
+		for _, n := range bitcoind.Container.NetworkSettings.Networks {
+			if n.IPAddress != "" {
+				bitcoindIP = n.IPAddress
+				break
+			}
+		}
+	}
+	internalBtcRpc := fmt.Sprintf("%s:18443", bitcoindIP)
 	electrsHandler := NewElectrsHandler(t, manager)
 	var electrs *dockertest.Resource
 	require.Eventually(t, func() bool {
@@ -212,6 +235,9 @@ func StartManager(t *testing.T, options ...TestManagerOption) *TestManager {
 
 	pkScript, err := txscript.PayToAddrScript(minerAddressDecoded)
 	require.NoError(t, err)
+	if len(tmCfg.SlashingPkScript) > 0 {
+		pkScript = tmCfg.SlashingPkScript
+	}
 
 	// start Babylon node
 	tmpDir, err := tempDir(t)

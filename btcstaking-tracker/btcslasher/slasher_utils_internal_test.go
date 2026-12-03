@@ -17,6 +17,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
+	"golang.org/x/sync/semaphore"
 )
 
 func TestBTCSlasher_slashBTCDelegation_exitUnslashable(t *testing.T) {
@@ -86,7 +87,7 @@ func TestBTCSlasher_slashBTCDelegation_exitUnslashable(t *testing.T) {
 
 	del := bstypes.NewBTCDelegationResponse(activeBTCDel, bstypes.BTCDelegationStatus_ACTIVE)
 
-	btcSlasher.slashBTCDelegation(fpBTCPK, fpSK, del)
+	btcSlasher.slashBTCDelegation(semaphore.NewWeighted(1), semaphore.NewWeighted(1), fpBTCPK, fpSK, del)
 
 	// check if the slashing result is correct
 	slashedFP := <-btcSlasher.slashResultChan

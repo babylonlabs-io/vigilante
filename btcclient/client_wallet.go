@@ -12,6 +12,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"go.uber.org/zap"
 
@@ -175,6 +176,23 @@ func (c *Client) getTxDetails(req notifier.ConfRequest, msg string) (*notifier.T
 	}
 
 	return res, notifierStateToWalletState(state), nil
+}
+
+// ConfirmationPkScript returns an output script of tx that TxDetails can build a
+// confirmation request from, i.e. one whose type txscript.ParsePkScript supports.
+// Some outputs (e.g. an OP_RETURN slashing output) cannot be used for that, so the
+// first supported output is chosen.
+func ConfirmationPkScript(tx *wire.MsgTx) ([]byte, error) {
+	for _, out := range tx.TxOut {
+		if _, err := txscript.ParsePkScript(out.PkScript); err == nil {
+			return out.PkScript, nil
+		}
+	}
+
+	return nil, fmt.Errorf(
+		"none of the %d output scripts of tx %s can be used to build a confirmation request: %w",
+		len(tx.TxOut), tx.TxHash(), txscript.ErrUnsupportedScriptType,
+	)
 }
 
 // TxDetails Fetch info about transaction from mempool or blockchain, requires node to have enabled  transaction index

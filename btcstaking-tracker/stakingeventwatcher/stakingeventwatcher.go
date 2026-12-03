@@ -25,6 +25,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	notifier "github.com/lightningnetwork/lnd/chainntnfs"
 	"go.uber.org/zap"
@@ -633,7 +634,13 @@ func (sew *StakingEventWatcher) buildSpendingTxProof(spendingTx *wire.MsgTx) (*b
 	if len(spendingTx.TxOut) == 0 {
 		panic(fmt.Errorf("stake spending tx has no outputs %s", spendingTx.TxHash().String())) // this is a software error
 	}
-	details, status, err := sew.btcClient.TxDetails(&txHash, spendingTx.TxOut[0].PkScript)
+	// out[0] may be an OP_RETURN slashing output, which cannot be used to
+	// build a confirmation request
+	pkScript, err := btcclient.ConfirmationPkScript(spendingTx)
+	if err != nil {
+		return nil, err
+	}
+	details, status, err := sew.btcClient.TxDetails(&txHash, pkScript)
 	if err != nil {
 		return nil, err
 	}
@@ -665,6 +672,11 @@ func (sew *StakingEventWatcher) waitForStakeSpendInclusionProof(
 	_ = retry.Do(func() error {
 		proof, err = sew.buildSpendingTxProof(spendingTx)
 		if err != nil {
+			// an unsupported script type is a permanent error
+			if errors.Is(err, txscript.ErrUnsupportedScriptType) {
+				return retry.Unrecoverable(err)
+			}
+
 			return err
 		}
 

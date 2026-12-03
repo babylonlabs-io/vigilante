@@ -738,6 +738,16 @@ func (tm *TestManager) Undelegate(
 }
 
 func (tm *TestManager) VoteAndEquivocate(t *testing.T, fpSK *btcec.PrivateKey) {
+	tm.VoteAndEquivocateFrom(t, fpSK, 1, 100)
+}
+
+// VoteAndEquivocateFrom is VoteAndEquivocate with an explicit public randomness
+// commit window. A long test setup pushes the Babylon tip past a commit that
+// starts at height 1, and a finality provider without timestamped pub rand for
+// the current tip never gets voting power, so BTC staking never activates.
+func (tm *TestManager) VoteAndEquivocateFrom(
+	t *testing.T, fpSK *btcec.PrivateKey, commitStartHeight, numPubRand uint64,
+) {
 	signerAddr := tm.BabylonClient.MustGetAddr()
 
 	// get the finality provider
@@ -749,13 +759,12 @@ func (tm *TestManager) VoteAndEquivocate(t *testing.T, fpSK *btcec.PrivateKey) {
 	_, err = tm.BabylonClient.ActivatedHeight()
 	require.Error(t, err)
 
-	activatedHeight := uint64(1)
-	commitStartHeight := activatedHeight
+	activatedHeight := commitStartHeight
 
 	/*
-		commit a number of public randomness since activatedHeight
+		commit a number of public randomness since commitStartHeight
 	*/
-	srList, msgCommitPubRandList, err := datagen.GenRandomMsgCommitPubRandList(r, fpSK, activatedHeight, 100)
+	srList, msgCommitPubRandList, err := datagen.GenRandomMsgCommitPubRandList(r, fpSK, commitStartHeight, numPubRand)
 	require.NoError(t, err)
 	msgCommitPubRandList.Signer = signerAddr
 	_, err = tm.BabylonClient.ReliablySendMsg(context.Background(), msgCommitPubRandList, nil, nil)
@@ -766,14 +775,24 @@ func (tm *TestManager) VoteAndEquivocate(t *testing.T, fpSK *btcec.PrivateKey) {
 
 	tm.waitForFpPubRandTimestamped(t, fpSK.PubKey())
 
+	lastLogged := time.Time{}
 	require.Eventually(t, func() bool {
 		acr, err := tm.BabylonClient.ActivatedHeight()
 		if err != nil {
+			// keep the wait diagnosable without flooding the log
+			if time.Since(lastLogged) > 15*time.Second {
+				if st, serr := tm.BabylonClient.RPCClient.Status(context.Background()); serr == nil {
+					t.Logf("waiting for BTC staking activation at Babylon height %d: %v",
+						st.SyncInfo.LatestBlockHeight, err)
+					lastLogged = time.Now()
+				}
+			}
+
 			return false
 		}
 		activatedHeight = acr.Height
 		return activatedHeight > 0
-	}, eventuallyWaitTimeOut, eventuallyPollTime)
+	}, 3*time.Minute, eventuallyPollTime)
 
 	/*
 		submit finality signature
@@ -785,6 +804,9 @@ func (tm *TestManager) VoteAndEquivocate(t *testing.T, fpSK *btcec.PrivateKey) {
 	msgToSign = append(msgToSign, blockToVote.Block.AppHash...)
 	// generate EOTS signature
 	idx := activatedHeight - commitStartHeight
+	require.Less(t, idx, numPubRand,
+		"BTC staking activated at height %d, past the committed pub-rand window [%d, %d)",
+		activatedHeight, commitStartHeight, commitStartHeight+numPubRand)
 	sig, err := eots.Sign(fpSK, srList.SRList[idx], msgToSign)
 	require.NoError(t, err)
 	eotsSig := bbn.NewSchnorrEOTSSigFromModNScalar(sig)

@@ -18,9 +18,11 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/cosmos/cosmos-sdk/types/query"
 	"github.com/hashicorp/go-multierror"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -29,6 +31,13 @@ const (
 )
 
 var ErrNotSlashable = errors.New("delegation is not slashable")
+
+// confirmationWaitConcurrency bounds how many k-deep confirmation waits poll the
+// Bitcoin node at the same time. It is independent of maxSlashingConcurrency,
+// which only bounds the build+broadcast phase: every delegation must be
+// broadcast, but tracking all of them at once would flood the node's RPC work
+// queue (each poll costs getrawtransaction + getblock + getbestblock).
+const confirmationWaitConcurrency = 64
 
 // StakingInfoProvider interface for types that can provide slashing path spend info
 type StakingInfoProvider interface {
@@ -52,6 +61,8 @@ type SlashResult struct {
 }
 
 func (bs *BTCSlasher) slashBTCDelegation(
+	sem *semaphore.Weighted,
+	waitSem *semaphore.Weighted,
 	fpBTCPK *bbn.BIP340PubKey,
 	extractedfpBTCSK *btcec.PrivateKey,
 	del *bstypes.BTCDelegationResponse,
@@ -61,60 +72,29 @@ func (bs *BTCSlasher) slashBTCDelegation(
 	defer cancel()
 
 	err := retry.Do(func() error {
-		innerCtx, innerCancel := context.WithCancel(ctx)
-		defer innerCancel()
-		errChan := make(chan error, 2)
-		txHashChan := make(chan *chainhash.Hash, 1)
-
-		attemptSlashingTx := func(isUnbonding bool) {
-			tx, err := bs.sendSlashingTx(innerCtx, fpBTCPK, extractedfpBTCSK, del, isUnbonding)
-			if err == nil {
-				select {
-				case txHashChan <- tx:
-				default:
-				}
-			} else {
-				errChan <- err
+		hash, pkScript, err := bs.broadcastSlashingTx(ctx, sem, fpBTCPK, extractedfpBTCSK, del)
+		if err != nil {
+			// we ignore context canceled errors
+			if errors.Is(err, context.Canceled) {
+				return nil
 			}
+
+			return err
+		}
+		// both the staking and the unbonding path are gone
+		if hash == nil {
+			return nil
 		}
 
-		go attemptSlashingTx(false)
-		go attemptSlashingTx(true)
+		txHash = hash
 
-		var accumulatedErr error
-		select {
-		case txHash = <-txHashChan:
-			// One of the transactions succeeded, cancel remaining attempts
-			innerCancel()
-		case <-ctx.Done():
-			// If context is canceled externally, stop everything
-			accumulatedErr = ctx.Err()
-		case err1 := <-errChan:
-			// First failure, wait for another
-			select {
-			case err2 := <-errChan:
-				accumulatedErr = multierror.Append(err1, err2)
-
-				// Check if both errors are not slashable
-				if errors.Is(err1, ErrNotSlashable) && errors.Is(err2, ErrNotSlashable) {
-					bs.logger.Info("Both staking and unbonding transactions are not slashable, skipping",
-						"delegation", del.BtcPk.MarshalHex(),
-						"finality_provider", fpBTCPK.MarshalHex(),
-					)
-					accumulatedErr = nil
-				}
-			case txHash = <-txHashChan:
-				// Second transaction succeeded, ignore the first error
-				innerCancel()
-			}
+		err = bs.waitForSlashingTxConfirmation(ctx, waitSem, hash, pkScript)
+		if errors.Is(err, context.Canceled) {
+			// shutting down: nothing failed
+			return nil
 		}
 
-		// We ignore context canceled errors
-		if errors.Is(accumulatedErr, context.Canceled) {
-			accumulatedErr = nil
-		}
-
-		return accumulatedErr
+		return err
 	},
 		retry.Context(ctx),
 		retry.Delay(bs.retrySleepTime),
@@ -139,13 +119,113 @@ func (bs *BTCSlasher) slashBTCDelegation(
 	utils.PushOrQuit[*SlashResult](bs.slashResultChan, slashRes, bs.quit)
 }
 
-func (bs *BTCSlasher) sendSlashingTx(
+type slashingTxBroadcast struct {
+	hash     *chainhash.Hash
+	pkScript []byte
+}
+
+// broadcastSlashingTx submits one of the delegation's two slashing
+// transactions - the staking path, or the unbonding path once the staking
+// output is no longer spendable - and returns its hash together with an output
+// script that a confirmation request can be built from.
+//
+// A worker permit is held for this phase only: the k-deep confirmation wait
+// happens after it is released, so a slow or never-ending wait cannot starve
+// the remaining delegations.
+func (bs *BTCSlasher) broadcastSlashingTx(
 	ctx context.Context,
+	sem *semaphore.Weighted,
+	fpBTCPK *bbn.BIP340PubKey,
+	extractedfpBTCSK *btcec.PrivateKey,
+	del *bstypes.BTCDelegationResponse,
+) (*chainhash.Hash, []byte, error) {
+	if err := sem.Acquire(ctx, 1); err != nil {
+		bs.logger.Errorf("failed to acquire semaphore: %v", err)
+
+		return nil, nil, err
+	}
+	defer sem.Release(1)
+
+	errChan := make(chan error, 2)
+	broadcastChan := make(chan slashingTxBroadcast, 1)
+
+	attemptSlashingTx := func(isUnbonding bool) {
+		hash, pkScript, err := bs.sendSlashingTx(fpBTCPK, extractedfpBTCSK, del, isUnbonding)
+		if err != nil {
+			errChan <- err
+
+			return
+		}
+
+		select {
+		case broadcastChan <- slashingTxBroadcast{hash: hash, pkScript: pkScript}:
+		default:
+		}
+	}
+
+	go attemptSlashingTx(false)
+	go attemptSlashingTx(true)
+
+	select {
+	case res := <-broadcastChan:
+		return res.hash, res.pkScript, nil
+	case <-ctx.Done():
+		// if context is canceled externally, stop everything
+		return nil, nil, ctx.Err()
+	case err1 := <-errChan:
+		select {
+		case err2 := <-errChan:
+			accumulatedErr := multierror.Append(err1, err2)
+
+			// check if both errors are not slashable
+			if errors.Is(err1, ErrNotSlashable) && errors.Is(err2, ErrNotSlashable) {
+				bs.logger.Info("Both staking and unbonding transactions are not slashable, skipping",
+					"delegation", del.BtcPk.MarshalHex(),
+					"finality_provider", fpBTCPK.MarshalHex(),
+				)
+
+				return nil, nil, nil
+			}
+
+			return nil, nil, accumulatedErr
+		case res := <-broadcastChan:
+			// the second transaction succeeded, ignore the first error
+			return res.hash, res.pkScript, nil
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+}
+
+// waitForSlashingTxConfirmation waits until the slashing tx is buried deep
+// enough. It holds no broadcast permit; confirmationWaitConcurrency bounds how
+// many of these polls run at once so a provider with thousands of delegations
+// cannot flood the Bitcoin node's RPC queue.
+func (bs *BTCSlasher) waitForSlashingTxConfirmation(
+	ctx context.Context,
+	waitSem *semaphore.Weighted,
+	txHash *chainhash.Hash,
+	pkScript []byte,
+) error {
+	if err := waitSem.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer waitSem.Release(1)
+
+	checkPointParams, err := bs.BBNQuerier.BTCCheckpointParams()
+	if err != nil {
+		return fmt.Errorf("failed to get BTC checkpoint parameters: %w", err)
+	}
+
+	return bs.waitForTxKDeep(ctx, txHash, pkScript, checkPointParams.Params.BtcConfirmationDepth)
+}
+
+func (bs *BTCSlasher) sendSlashingTx(
 	fpBTCPK *bbn.BIP340PubKey,
 	extractedfpBTCSK *btcec.PrivateKey,
 	del *bstypes.BTCDelegationResponse,
 	isUnbondingSlashingTx bool,
-) (*chainhash.Hash, error) {
+) (*chainhash.Hash, []byte, error) {
 	var (
 		err     error
 		slashTx *bstypes.BTCSlashingTx
@@ -154,19 +234,29 @@ func (bs *BTCSlasher) sendSlashingTx(
 	if isUnbondingSlashingTx {
 		slashTx, err = bstypes.NewBTCSlashingTxFromHex(del.UndelegationResponse.SlashingTxHex)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	} else {
 		slashTx, err = bstypes.NewBTCSlashingTxFromHex(del.SlashingTxHex)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	txHash := slashTx.MustGetTxHash()
 	if bs.isTxSubmittedToBitcoin(txHash) {
-		// already submitted to Bitcoin, skip
-		return txHash, nil
+		// already submitted to Bitcoin, skip the broadcast but still report a
+		// script the caller can follow its confirmation with
+		msgTx, err := slashTx.ToMsgTx()
+		if err != nil {
+			return nil, nil, err
+		}
+		pkScript, err := btcclient.ConfirmationPkScript(msgTx)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return txHash, pkScript, nil
 	}
 
 	// check if the staking/unbonding tx's output is indeed spendable
@@ -175,19 +265,19 @@ func (bs *BTCSlasher) sendSlashingTx(
 	if isUnbondingSlashingTx {
 		ubondingTx, errDecode := hex.DecodeString(del.UndelegationResponse.UnbondingTxHex)
 		if errDecode != nil {
-			return nil, errDecode
+			return nil, nil, errDecode
 		}
 		spendable, err = bs.isTaprootOutputSpendable(ubondingTx, 0)
 	} else {
 		stakingTx, errDecode := hex.DecodeString(del.StakingTxHex)
 		if errDecode != nil {
-			return nil, errDecode
+			return nil, nil, errDecode
 		}
 		spendable, err = bs.isTaprootOutputSpendable(stakingTx, del.StakingOutputIdx)
 	}
 	if err != nil {
 		// Warning: this can only be an error in Bitcoin side
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"failed to check if BTC delegation %s under finality provider %s is slashable: %w",
 			del.BtcPk.MarshalHex(),
 			fpBTCPK.MarshalHex(),
@@ -196,7 +286,7 @@ func (bs *BTCSlasher) sendSlashingTx(
 	}
 	// this staking/unbonding tx is no longer slashable on Bitcoin
 	if !spendable {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"the staking/unbonding tx of BTC delegation %s under finality provider %s is not slashable: %w",
 			del.BtcPk.MarshalHex(),
 			fpBTCPK.MarshalHex(),
@@ -207,7 +297,7 @@ func (bs *BTCSlasher) sendSlashingTx(
 	// get BTC staking parameter with the version in this BTC delegation
 	bsParamsResp, err := bs.BBNQuerier.BTCStakingParamsByVersion(del.ParamsVersion)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get BTC staking parameter at version %d", del.ParamsVersion)
+		return nil, nil, fmt.Errorf("failed to get BTC staking parameter at version %d", del.ParamsVersion)
 	}
 	bsParams := &bsParamsResp.Params
 
@@ -222,7 +312,7 @@ func (bs *BTCSlasher) sendSlashingTx(
 	bs.mu.Unlock()
 	if err != nil {
 		// Warning: this can only be a programming error in Babylon side
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"failed to build witness for BTC delegation %s under finality provider %s: %w",
 			del.BtcPk.MarshalHex(),
 			fpBTCPK.MarshalHex(),
@@ -238,7 +328,7 @@ func (bs *BTCSlasher) sendSlashingTx(
 	// submit slashing tx
 	txHash, err = bs.BTCClient.SendRawTransactionWithBurnLimit(slashingMsgTxWithWitness, true, maxBurnAmountBTC)
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"failed to submit slashing tx of BTC delegation %s under finality provider %s to Bitcoin: %w",
 			del.BtcPk.MarshalHex(),
 			fpBTCPK.MarshalHex(),
@@ -252,18 +342,16 @@ func (bs *BTCSlasher) sendSlashingTx(
 		fpBTCPK.MarshalHex(),
 	)
 
-	checkPointParams, err := bs.BBNQuerier.BTCCheckpointParams()
+	// out[0] pays to params.SlashingPkScript, which may be an OP_RETURN burn
+	// script that cannot be used to build a confirmation request
+	pkScript, err := btcclient.ConfirmationPkScript(slashingMsgTxWithWitness)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get BTC staking parameter at version %d", del.ParamsVersion)
+		return nil, nil, fmt.Errorf(
+			"failed to build confirmation request for slashing tx %s: %w", txHash, err,
+		)
 	}
 
-	ckptParams := checkPointParams.Params
-	pkScript := slashingMsgTxWithWitness.TxOut[0].PkScript
-	if err := bs.waitForTxKDeep(ctx, txHash, pkScript, ckptParams.BtcConfirmationDepth); err != nil {
-		return nil, err
-	}
-
-	return txHash, nil
+	return txHash, pkScript, nil
 }
 
 // buildSlashingTxWithWitness is the unified function for building slashing transactions
@@ -509,10 +597,27 @@ func (bs *BTCSlasher) getAllActiveAndUnbondedBTCDelegations(
 }
 
 func (bs *BTCSlasher) waitForTxKDeep(ctx context.Context, txHash *chainhash.Hash, pkScript []byte, k uint32) error {
-	return retry.Do(func() error {
+	// a tx that is in neither the mempool nor the chain was dropped or
+	// conflicted; the caller must retry both spend paths, so the error has to
+	// leave this function unwrapped from retry.Unrecoverable
+	var dropped error
+
+	err := retry.Do(func() error {
 		details, status, err := bs.BTCClient.TxDetails(txHash, pkScript)
 		if err != nil {
+			// an unsupported script type is a permanent error: retrying
+			// cannot succeed and only pins the slashing worker
+			if errors.Is(err, txscript.ErrUnsupportedScriptType) {
+				return retry.Unrecoverable(err)
+			}
+
 			return fmt.Errorf("failed to get tx details: %w", err)
+		}
+
+		if status == btcclient.TxNotFound {
+			dropped = fmt.Errorf("tx %s is in neither the mempool nor the chain", txHash)
+
+			return retry.Unrecoverable(dropped)
 		}
 
 		if status != btcclient.TxInChain {
@@ -545,4 +650,9 @@ func (bs *BTCSlasher) waitForTxKDeep(ctx context.Context, txHash *chainhash.Hash
 			)
 		}),
 	)
+	if dropped != nil {
+		return dropped
+	}
+
+	return err
 }
