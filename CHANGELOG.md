@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ### Bug Fixes
 
+* [#560](https://github.com/babylonlabs-io/vigilante/pull/560) fix: patch CVEs in the Docker image (Go 1.26.11, alpine 3.24.4, grpc, x/net, x/crypto, x/text, go-ethereum, otel, go-jose, go-getter, klauspost/compress, msgpack, babylon v4.8.0 (cosmos-sdk v0.53.8, wasmd v0.60.9, ibc-go v10.5.0, wasmvm v2.3.5; drops x/crisis from the binary), cometbft v0.38.23, pgx/v5, lnd/kvdb v1.4.18 and lnd/sqldb v1.0.14 (drop pgx/v4, pgconn, pgproto3/v2), etcd v3.5.33, mapstructure, edwards25519, gorilla/websocket, dockertest/docker/runc test deps). GO-2026-5932 remains: x/crypto v0.59.0 moves openpgp to the deprecated golang.org/x/crypto/openpgp module, which cosmos-sdk still imports, and there is no fix
 * [#541](https://github.com/babylonlabs-io/vigilante/pull/541) fix: rehydrate submitter `lastSubmittedCheckpoint` from store on restart so the RBF path has valid Tx1/Tx2 info instead of panicking / looping on a nil Tx2
 * [#513](https://github.com/babylonlabs-io/vigilante/pull/513) fix: replace panic with error return for non-unbonding spending paths
 * [#537](https://github.com/babylonlabs-io/vigilante/pull/537) fix(slasher): use correct tx output index in slashing confirmation
