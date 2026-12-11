@@ -31,7 +31,7 @@ concurrency:
 jobs:
   backport:
     name: Backport
-    runs-on: ubuntu-latest
+    runs-on: { group: static-egress-public, labels: [ubuntu-24.04-2core-static-public] }
     # Observed slowest of the last 10 successful runs: 5s. A real backport
     # clones the repository and pushes a branch.
     timeout-minutes: 10

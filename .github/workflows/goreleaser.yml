@@ -24,7 +24,7 @@ concurrency:
 jobs:
   goreleaser:
     name: Create release with assets
-    runs-on: ubuntu-latest
+    runs-on: { group: static-egress-public, labels: [ubuntu-24.04-2core-static-public] }
     # No successful run of this job yet; the previous release job failed after
     # about 3.5 min. It pulls goreleaser-cross and cross-compiles with cgo.
     timeout-minutes: 45
